@@ -1,0 +1,54 @@
+name: Validate workflows
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-workflows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate YAML syntax and Wrangler v4 --remote invariant
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys, yaml
+
+          wf_dir = pathlib.Path(".github/workflows")
+          errors = []
+          for p in sorted(wf_dir.glob("*.yml")):
+              text = p.read_text(encoding="utf-8")
+              try:
+                  data = yaml.safe_load(text)
+              except Exception as exc:
+                  errors.append(f"{p}: YAML parse error: {exc}")
+                  continue
+              if not isinstance(data, dict) or "jobs" not in data:
+                  errors.append(f"{p}: missing top-level jobs mapping")
+              if p.name == "validate-workflows.yml":
+                  print(f"OK: {p}")
+                  continue
+              # Ensure no unpinned `npm install -g wrangler` without @version
+              if re.search(r"npm install -g wrangler(?:\s|$)", text):
+                  errors.append(f"{p}: unpinned 'npm install -g wrangler' (pin wrangler@4)")
+              # Ensure every `r2 object put/get/delete` command includes --remote
+              joined = re.sub(r"\\\n\s*", " ", text)
+              for i, line in enumerate(joined.splitlines(), 1):
+                  if re.search(r"r2 object (?:put|get|delete)\b", line) and "--remote" not in line and not line.lstrip().startswith("#"):
+                      errors.append(f"{p}:{i}: r2 object command missing --remote: {line.strip()}")
+              print(f"OK: {p}")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}", file=sys.stderr)
+              sys.exit(1)
+          PY

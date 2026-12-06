@@ -80,11 +80,16 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          set -euo pipefail
           for s in ${{ steps.build.outputs.built }}; do
             # --remote is REQUIRED in wrangler v4, or the write goes to a local
-            # simulation and the job passes having published nothing.
-            npx --yes wrangler@4 r2 object put "inthegame-data/afl/turnover-points-$s.json" --file "turnover-points-$s.json" \
-              --content-type application/json --cache-control "public, max-age=3600" --remote
+            # simulation and the job passes having published nothing. Retry transient R2 5xx.
+            for attempt in 1 2 3; do
+              npx --yes wrangler@4 r2 object put "inthegame-data/afl/turnover-points-$s.json" --file "turnover-points-$s.json" \
+                --content-type application/json --cache-control "public, max-age=3600" --remote && break
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 3))
+            done
           done
 
       - name: Confirm what is actually served
