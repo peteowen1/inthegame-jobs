@@ -15,6 +15,10 @@ on:
     - cron: "5 0 * * *"   # 00:05 UTC daily
   workflow_dispatch:
 
+concurrency:
+  group: daily-deck
+  cancel-in-progress: false
+
 # GITHUB_TOKEN is unused: the checkout uses ITG_READ_TOKEN, uploads use the Cloudflare token.
 permissions:
   contents: read
@@ -40,7 +44,7 @@ jobs:
 
       - name: Build deck snapshots
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           node scripts/build-daily-deck.mjs --out daily-deck-out
 
       # always(), so a sport that built successfully still ships when its
@@ -57,7 +61,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npm install -g wrangler
+          npm install -g wrangler@4
           uploaded=0; skipped=0
           for f in daily-deck-out/football/daily-deck/*.json daily-deck-out/afl/daily-deck/*.json; do
             [ -e "$f" ] || continue
@@ -72,9 +76,13 @@ jobs:
               echo "SKIP (exists, immutable): $key"
               skipped=$((skipped + 1))
             elif grep -qiE "not found|does not exist|404" /tmp/get-out.log; then
-              wrangler r2 object put "inthegame-data/$key" --file "$f" \
-                --content-type "application/json" \
-                --cache-control "public, max-age=86400, immutable" --remote
+              for attempt in 1 2 3; do
+                wrangler r2 object put "inthegame-data/$key" --file "$f" \
+                  --content-type "application/json" \
+                  --cache-control "public, max-age=86400, immutable" --remote && break
+                if [ "$attempt" -eq 3 ]; then exit 1; fi
+                sleep $((attempt * 3))
+              done
               echo "UPLOADED: $key"
               uploaded=$((uploaded + 1))
             else

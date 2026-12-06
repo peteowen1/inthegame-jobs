@@ -61,6 +61,9 @@ jobs:
         run: |
           node scripts/build-player-index.test.mjs
           node scripts/player-pages.test.mjs
+          if [ -f scripts/indexnow-sitemap-diff.test.mjs ]; then
+            node scripts/indexnow-sitemap-diff.test.mjs
+          fi
 
       - name: Build the index
         # The builder refuses to write (non-zero exit) on fewer than 1,000
@@ -69,15 +72,19 @@ jobs:
         run: node scripts/build-player-index.mjs --out player-index.json
 
       - name: Upload to R2
-        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: "4"
-          # --remote is REQUIRED in wrangler v4 for R2 uploads; without it the
-          # write goes to a local simulation and the job passes having published
-          # nothing.
-          command: r2 object put inthegame-data/afl/player-index.json --file player-index.json --content-type application/json --cache-control "public, max-age=300" --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # --remote is REQUIRED in wrangler v4 for R2 uploads; retry transient R2 5xx up to 3 times.
+          for attempt in 1 2 3; do
+            npx --yes wrangler@4 r2 object put inthegame-data/afl/player-index.json \
+              --file player-index.json --content-type application/json \
+              --cache-control "public, max-age=300" --remote && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 3))
+          done
 
       - name: Confirm what is actually served
         run: |
@@ -131,40 +138,43 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          n=0
-          # Shards are the 36 single-character files (0-9, a-z); anything else
-          # (the ratings-page snapshots) is uploaded below and not counted.
-          for f in football-index/?.json; do
-            npx --yes wrangler@4 r2 object put "inthegame-data/football/player-index/$(basename "$f")" --file "$f" --content-type application/json --cache-control "public, max-age=300" --remote
-            n=$((n + 1))
-          done
-          npx --yes wrangler@4 r2 object put inthegame-data/football/player-index/sitemap.xml --file football-index/sitemap.xml --content-type "application/xml; charset=utf-8" --cache-control "public, max-age=3600" --remote
+          # Pre-warm wrangler@4 once before parallel uploads so xargs workers do not race on npx install.
+          npx --yes wrangler@4 --version
+          put_r2() {
+            local key="$1" file="$2" ctype="$3" cc="$4"
+            local attempt
+            for attempt in 1 2 3; do
+              npx --yes wrangler@4 r2 object put "$key" --file "$file" \
+                --content-type "$ctype" --cache-control "$cc" --remote && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+          export -f put_r2
+
+          # Upload team shards BEFORE player shards so player pages never link to missing club shards.
+          if [ -d football-index/teams ]; then
+            t=$(ls football-index/teams/?.json | wc -l)
+            if [ "$t" -ne 36 ]; then echo "::error::expected 36 team shards, found $t"; exit 1; fi
+            ls football-index/teams/?.json | xargs -P 8 -I{} bash -c 'put_r2 "inthegame-data/football/player-index/teams/$(basename "$1")" "$1" "application/json" "public, max-age=300"' _ {}
+            put_r2 "inthegame-data/football/player-index/teams/sitemap.xml" "football-index/teams/sitemap.xml" "application/xml; charset=utf-8" "public, max-age=3600"
+            echo "uploaded $t team shards + teams/sitemap.xml"
+          fi
+
+          # Upload the 36 single-character player shards in parallel, then sitemap.xml last.
+          n=$(ls football-index/?.json | wc -l)
+          if [ "$n" -ne 36 ]; then echo "::error::expected 36 shards, found $n"; exit 1; fi
+          ls football-index/?.json | xargs -P 8 -I{} bash -c 'put_r2 "inthegame-data/football/player-index/$(basename "$1")" "$1" "application/json" "public, max-age=300"' _ {}
+          put_r2 "inthegame-data/football/player-index/sitemap.xml" "football-index/sitemap.xml" "application/xml; charset=utf-8" "public, max-age=3600"
           echo "uploaded $n shards + sitemap.xml"
-          if [ "$n" -ne 36 ]; then echo "::error::expected 36 shards, uploaded $n"; exit 1; fi
-          # The ratings-page snapshots: top.json (/football/player-ratings) and
-          # team-top.json (/football/team-ratings). Optional: the builder skips
-          # one with a ::warning:: on failure, and its Function then serves the
-          # page without it (and ignores a copy older than 24 h).
+
+          # Optional ratings-page snapshots: top.json and team-top.json.
           for f in top team-top; do
             if [ -f "football-index/$f.json" ]; then
-              npx --yes wrangler@4 r2 object put "inthegame-data/football/player-index/$f.json" --file "football-index/$f.json" --content-type application/json --cache-control "public, max-age=300" --remote
+              put_r2 "inthegame-data/football/player-index/$f.json" "football-index/$f.json" "application/json" "public, max-age=300"
               echo "uploaded $f.json"
             fi
           done
-          # The findable football team pages: 36 club shards + their sitemap,
-          # all-or-nothing (the builder writes the whole teams/ folder or none of
-          # it, and warns). Shards first, sitemap last, so the sitemap never
-          # lists a page whose shard has not landed.
-          if [ -d football-index/teams ]; then
-            t=0
-            for f in football-index/teams/?.json; do
-              npx --yes wrangler@4 r2 object put "inthegame-data/football/player-index/teams/$(basename "$f")" --file "$f" --content-type application/json --cache-control "public, max-age=300" --remote
-              t=$((t + 1))
-            done
-            if [ "$t" -ne 36 ]; then echo "::error::expected 36 team shards, uploaded $t"; exit 1; fi
-            npx --yes wrangler@4 r2 object put inthegame-data/football/player-index/teams/sitemap.xml --file football-index/teams/sitemap.xml --content-type "application/xml; charset=utf-8" --cache-control "public, max-age=3600" --remote
-            echo "uploaded $t team shards + teams/sitemap.xml"
-          fi
 
       - name: Confirm the football index is served
         run: |
@@ -217,5 +227,11 @@ jobs:
           set -euo pipefail
           node scripts/build-football-match-ids.mjs --out match-ids
           npx --yes wrangler@4 --version
-          ls match-ids/*.json | xargs -P 8 -I{} sh -c 'npx --yes wrangler@4 r2 object put "inthegame-data/football/match-ids/$(basename "$1")" --file "$1" --content-type application/json --cache-control "public, max-age=300" --remote' _ {}
+          ls match-ids/*.json | xargs -P 8 -I{} bash -c '
+            for attempt in 1 2 3; do
+              npx --yes wrangler@4 r2 object put "inthegame-data/football/match-ids/$(basename "$1")" --file "$1" --content-type application/json --cache-control "public, max-age=300" --remote && exit 0
+              sleep $((attempt * 3))
+            done
+            exit 1
+          ' _ {}
           echo "uploaded $(ls match-ids/*.json | wc -l) match-id files"
