@@ -95,6 +95,8 @@ jobs:
     env:
       # The report is dated in the site's own time zone, not the runner's UTC.
       TZ: Australia/Melbourne
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      WATCHDOG_GEMINI_MODEL: gemini-3.5-flash-lite
     steps:
       # The scripts live in the private site repo; this public repo holds only
       # the workflow. Latest commit of main, no history, token not kept in .git.
@@ -146,7 +148,7 @@ jobs:
       # jq -e, not -r alone: a failed fetch would otherwise write the string
       # "null" into the file and surface as an opaque "Authentication failed".
       - name: Fetch GitHub OIDC token
-        if: vars.ANTHROPIC_FEDERATION_RULE_ID != ''
+        if: vars.ANTHROPIC_FEDERATION_RULE_ID != '' && env.GEMINI_API_KEY == ''
         # A failed fetch leaves no token file; the judge then reports
         # "judge: unavailable" with the probe's FAILs instead of the job dying.
         continue-on-error: true
@@ -167,12 +169,10 @@ jobs:
         run: node scripts/watchdog/judge.mjs --dir .watchdog/run --prev .watchdog/prev
 
       # Freshness reader (docs/plans/SITE-FRESHNESS-2026-10-17.md, layer 2): each
-      # page's visible text plus today's date to Haiku 5.5, "what here is wrong
-      # for this date?". Its own OIDC token: the judge's may be past its ~5
-      # minute life by now. Dry run like the judge: findings go to the job
-      # summary and the artifact; issue filing comes after 3 nights of tuning.
+      # page's visible text plus today's date to Gemini 3.5 Flash-Lite (or Haiku 5.5 fallback),
+      # "what here is wrong for this date?".
       - name: Fetch GitHub OIDC token for the freshness reader
-        if: always() && vars.ANTHROPIC_FEDERATION_RULE_ID != ''
+        if: always() && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && env.GEMINI_API_KEY == ''
         continue-on-error: true
         run: |
           set -o pipefail
@@ -197,9 +197,9 @@ jobs:
 
       # Consistency reader: the same reader with --lens consistency, "does any
       # number on this page disagree with another on the same page?" (UX
-      # invariant #1). Own OIDC token again, for the same reason. Dry run.
+      # invariant #1).
       - name: Fetch GitHub OIDC token for the consistency reader
-        if: always() && vars.ANTHROPIC_FEDERATION_RULE_ID != ''
+        if: always() && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && env.GEMINI_API_KEY == ''
         continue-on-error: true
         run: |
           set -o pipefail
@@ -269,7 +269,7 @@ jobs:
       # reader wrote no result, could not sign in, or left over 10% of pages
       # unread (night 1's 16 of 54 max_tokens stops would have gone red too).
       - name: Fail if a reader missed the night
-        if: always() && vars.ANTHROPIC_FEDERATION_RULE_ID != ''
+        if: always() && (vars.ANTHROPIC_FEDERATION_RULE_ID != '' || env.GEMINI_API_KEY != '')
         run: |
           bash scripts/watchdog/check-readers.test.sh
           bash scripts/watchdog/check-readers.sh .watchdog/run
